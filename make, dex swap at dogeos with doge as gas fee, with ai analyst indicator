@@ -1,0 +1,206 @@
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IERC20 {
+    function balanceOf(address) external view returns (uint256);
+    function transfer(address, uint256) external returns (bool);
+    function transferFrom(address, address, uint256) external returns (bool);
+}
+
+contract DogeAISwap {
+    IERC20 public immutable tokenA;
+    IERC20 public immutable tokenB;
+
+    address public owner;
+    address public aiOracle;
+
+    uint256 public reserveA;
+    uint256 public reserveB;
+
+    uint256 public constant FEE_NUMERATOR = 997;
+    uint256 public constant FEE_DENOMINATOR = 1000;
+
+    bool private locked;
+
+    enum Signal {
+        HOLD,
+        BUY,
+        SELL
+    }
+
+    struct AIAnalysis {
+        Signal signal;
+        uint256 rsi;       // 0-10000 (basis points)
+        int256 macd;
+        uint256 emaFast;
+        uint256 emaSlow;
+        uint256 timestamp;
+    }
+
+    AIAnalysis public analysis;
+
+    event LiquidityAdded(uint256 amountA, uint256 amountB);
+    event Swap(
+        address indexed user,
+        address indexed tokenIn,
+        uint256 amountIn,
+        uint256 amountOut
+    );
+    event AIUpdated(Signal signal, uint256 rsi, int256 macd);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!locked, "Reentrant");
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    constructor(address _tokenA, address _tokenB) {
+        require(_tokenA != _tokenB, "Same token");
+        require(_tokenA != address(0) && _tokenB != address(0), "Zero address");
+
+        tokenA = IERC20(_tokenA);
+        tokenB = IERC20(_tokenB);
+
+        owner = msg.sender;
+        aiOracle = msg.sender;
+    }
+
+    // Owner supplies initial liquidity
+    function addLiquidity(
+        uint256 amountA,
+        uint256 amountB
+    ) external onlyOwner nonReentrant {
+        require(amountA > 0 && amountB > 0, "Invalid amount");
+
+        _safeTransferFrom(tokenA, msg.sender, amountA);
+        _safeTransferFrom(tokenB, msg.sender, amountB);
+
+        reserveA = tokenA.balanceOf(address(this));
+        reserveB = tokenB.balanceOf(address(this));
+
+        emit LiquidityAdded(amountA, amountB);
+    }
+
+    // Swap token A -> B or B -> A
+    function swap(
+        address tokenIn,
+        uint256 amountIn,
+        uint256 minAmountOut
+    ) external nonReentrant returns (uint256 amountOut) {
+        require(amountIn > 0, "Zero input");
+
+        bool isA = tokenIn == address(tokenA);
+        require(isA || tokenIn == address(tokenB), "Invalid token");
+
+        uint256 reserveIn = isA ? reserveA : reserveB;
+        uint256 reserveOut = isA ? reserveB : reserveA;
+
+        require(reserveIn > 0 && reserveOut > 0, "No liquidity");
+
+        IERC20 input = isA ? tokenA : tokenB;
+        IERC20 output = isA ? tokenB : tokenA;
+
+        _safeTransferFrom(input, msg.sender, amountIn);
+
+        uint256 amountWithFee = amountIn * FEE_NUMERATOR;
+
+        amountOut = (
+            amountWithFee * reserveOut
+        ) / (
+            reserveIn * FEE_DENOMINATOR + amountWithFee
+        );
+
+        require(amountOut >= minAmountOut, "Slippage exceeded");
+        require(amountOut > 0 && amountOut < reserveOut, "Invalid output");
+
+        _safeTransfer(output, msg.sender, amountOut);
+
+        reserveA = tokenA.balanceOf(address(this));
+        reserveB = tokenB.balanceOf(address(this));
+
+        emit Swap(msg.sender, tokenIn, amountIn, amountOut);
+    }
+
+    // AI Oracle submits technical indicators
+    function updateAI(
+        Signal _signal,
+        uint256 _rsi,
+        int256 _macd,
+        uint256 _emaFast,
+        uint256 _emaSlow
+    ) external {
+        require(msg.sender == aiOracle, "Not AI oracle");
+        require(_rsi <= 10000, "Invalid RSI");
+
+        analysis = AIAnalysis({
+            signal: _signal,
+            rsi: _rsi,
+            macd: _macd,
+            emaFast: _emaFast,
+            emaSlow: _emaSlow,
+            timestamp: block.timestamp
+        });
+
+        emit AIUpdated(_signal, _rsi, _macd);
+    }
+
+    function getAIAnalysis()
+        external
+        view
+        returns (AIAnalysis memory)
+    {
+        return analysis;
+    }
+
+    function getSignal()
+        external
+        view
+        returns (Signal)
+    {
+        require(block.timestamp <= analysis.timestamp + 1 hours,
+            "AI data expired");
+
+        return analysis.signal;
+    }
+
+    function setAIOracle(address newOracle) external onlyOwner {
+        require(newOracle != address(0), "Zero address");
+        aiOracle = newOracle;
+    }
+
+    function _safeTransfer(
+        IERC20 token,
+        address to,
+        uint256 amount
+    ) internal {
+        (bool ok, bytes memory data) = address(token).call(
+            abi.encodeWithSelector(token.transfer.selector, to, amount)
+        );
+        require(ok && (data.length == 0 || abi.decode(data, (bool))),
+            "Transfer failed");
+    }
+
+    function _safeTransferFrom(
+        IERC20 token,
+        address from,
+        uint256 amount
+    ) internal {
+        (bool ok, bytes memory data) = address(token).call(
+            abi.encodeWithSelector(
+                token.transferFrom.selector,
+                from,
+                address(this),
+                amount
+            )
+        );
+        require(ok && (data.length == 0 || abi.decode(data, (bool))),
+            "TransferFrom failed");
+    }
+}
